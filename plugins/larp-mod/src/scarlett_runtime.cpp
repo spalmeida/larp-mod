@@ -1333,6 +1333,38 @@ bool submit_vehicle_create(uint64_t model_hash,
     return out_status == 5 && out_request_id != 0xFFFFFFFFu;
 }
 
+// True only when a ped or vehicle pool slot holds a fully built entity that natives can
+// safely be called on: its GUID resolves back to the same slot, the slot did not
+// change while we looked, and the virtual method DOES_ENTITY_EXIST dispatches to is
+// set. Half-built slots fail one of these; calling a native on them faults inside the
+// game (DOES_ENTITY_EXIST jumps through 0xFFFFFFFFFFFFFFFF), and repeated faults
+// crash it. Every pool scan goes through this before any native call.
+bool pool_entity_settled(uintptr_t base,
+                          uintptr_t slots,
+                          size_t index,
+                          uint32_t seen_state,
+                          uintptr_t entity_addr,
+                          const vise::NativeHandle& guid) noexcept {
+    const bool guid_sane = guid.valid() &&
+        guid.lo != ~0ull && guid.hi != ~0ull &&
+        static_cast<uint32_t>(guid.lo) != 0xFFFFFFFFu &&
+        static_cast<uint32_t>(guid.lo >> 32u) != 0xFFFFFFFFu &&
+        static_cast<uint32_t>(guid.hi) != 0xFFFFFFFFu &&
+        static_cast<uint32_t>(guid.hi >> 32u) != 0xFFFFFFFFu;
+    if (!guid_sane || !is_exec_rva(kRvaEntityGuidLookup) ||
+        seh_resolve_entity(base, kRvaEntityGuidLookup, guid) != entity_addr) {
+        return false;
+    }
+    uintptr_t vtable = 0u;
+    uintptr_t exists_method = 0u;
+    uint32_t current_state = 0u;
+    return safe_read(entity_addr, vtable) && vtable >= base &&
+           vtable - base <= kScarlettImageSize - 2u * sizeof(uintptr_t) &&
+           safe_read(vtable + sizeof(uintptr_t), exists_method) && exists_method >= base &&
+           is_exec_rva(exists_method - base) &&
+           safe_read(slots + index * sizeof(uint32_t), current_state) && current_state == seen_state;
+}
+
 int find_spawned_vehicle(const natives::Invoker& inv,
                          const VehiclePoolSnapshot& before,
                          uint64_t model_hash,
@@ -1371,29 +1403,7 @@ int find_spawned_vehicle(const natives::Invoker& inv,
         }
 
         const auto guid = seh_entity_to_guid(base, entity_addr);
-        // Reject unsettled all-ones guid lanes before calling DOES_ENTITY_EXIST
-        // (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501 on half-built pool slots).
-        const bool guid_sane = guid.valid() &&
-            guid.lo != ~0ull && guid.hi != ~0ull &&
-            static_cast<uint32_t>(guid.lo) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.lo >> 32u) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi >> 32u) != 0xFFFFFFFFu;
-        if (!guid_sane || seh_resolve_entity(base, kRvaEntityGuidLookup, guid) != entity_addr) {
-            continue;
-        }
-
-        // A newly allocated slot can already have a GUID and model while the
-        // virtual method that DOES_ENTITY_EXIST dispatches to is still unset.
-        // Poll again once the GUID, slot generation, and dispatch target agree.
-        uintptr_t vtable = 0u;
-        uintptr_t exists_method = 0u;
-        uint32_t current_state = 0u;
-        if (!safe_read(entity_addr, vtable) || vtable < base ||
-            vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
-            !safe_read(vtable + sizeof(uintptr_t), exists_method) || exists_method < base ||
-            !is_exec_rva(exists_method - base) ||
-            !safe_read(raw.slots + i * sizeof(uint32_t), current_state) || current_state != after[i] ||
+        if (!pool_entity_settled(base, raw.slots, i, after[i], entity_addr, guid) ||
             !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
             continue;
         }
@@ -1446,15 +1456,8 @@ bool find_nearest_empty_vehicle(const natives::Invoker& inv,
         }
 
         const auto guid = seh_entity_to_guid(base, entity_addr);
-        // Reject unsettled all-ones guid lanes before calling DOES_ENTITY_EXIST
-        // (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501 on half-built pool slots).
-        const bool guid_sane = guid.valid() &&
-            guid.lo != ~0ull && guid.hi != ~0ull &&
-            static_cast<uint32_t>(guid.lo) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.lo >> 32u) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi >> 32u) != 0xFFFFFFFFu;
-        if (!guid_sane || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
+        if (!pool_entity_settled(base, raw.slots, i, states[i], entity_addr, guid) ||
+            !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
             continue;
         }
 
@@ -1523,7 +1526,7 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
                 continue;
             }
             const auto guid = seh_entity_to_guid(base, entity_addr);
-            if (!guid.valid()) {
+            if (!pool_entity_settled(base, raw.slots, i, states[i], entity_addr, guid)) {
                 continue;
             }
             if (exclude_vehicle.valid() &&
@@ -2477,7 +2480,8 @@ int find_spawned_ped(const natives::Invoker& inv,
             continue;
         }
         const auto guid = seh_entity_to_guid(base, ped_addr);
-        if (!guid.valid() || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
+        if (!pool_entity_settled(base, raw.slots, i, after[i], ped_addr, guid) ||
+            !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
             continue;
         }
         const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, guid, true);
@@ -2527,7 +2531,7 @@ std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
             }
             const uintptr_t ped_addr = raw.storage + i * raw.stride;
             const auto guid = seh_entity_to_guid(base, ped_addr);
-            if (!guid.valid()) {
+            if (!pool_entity_settled(base, raw.slots, i, states[i], ped_addr, guid)) {
                 continue;
             }
             if (guid.lo == player_ped.lo && guid.hi == player_ped.hi) {

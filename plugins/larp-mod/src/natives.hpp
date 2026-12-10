@@ -686,11 +686,17 @@ static_assert(alignof(AlignedHandle) == 16 && sizeof(AlignedHandle) == 16,
 // handle turns into a crash. So:
 //  * every entity handle that was an argument of a faulting call is poisoned and is
 //    never sent to the game again (the call returns "nothing" instead);
-//  * a native that faults kMaxFaultsPerNative times is switched off for the session.
+//  * a native that faults with no entity argument is broken itself: it is switched off
+//    after kMaxFaultsPerNative faults;
+//  * a native that faults on entity arguments is usually fine (the entity was bad, and
+//    that handle is now poisoned); it is switched off only after kMaxHandleFaultsPerNative,
+//    as a last line of defence. Widely used natives such as DOES_ENTITY_EXIST must not be
+//    lost to a few bad handles.
 // ---------------------------------------------------------------------------
 class NativeGuard {
 public:
     static constexpr int kMaxFaultsPerNative = 3;
+    static constexpr int kMaxHandleFaultsPerNative = 8;
     static constexpr std::size_t kMaxPoisoned = 4096u;
 
     static NativeGuard& instance() noexcept {
@@ -716,12 +722,13 @@ public:
     }
 
     // Returns true when this fault switched the native off.
-    bool record_fault(uint64_t native_hash) noexcept {
+    bool record_fault(uint64_t native_hash, bool had_handle_arg) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         ++total_faults_;
         pending_notice_ = true;
         const int n = ++faults_[native_hash];
-        if (n >= kMaxFaultsPerNative && blocked_.insert(native_hash).second) {
+        const int limit = had_handle_arg ? kMaxHandleFaultsPerNative : kMaxFaultsPerNative;
+        if (n >= limit && blocked_.insert(native_hash).second) {
             return true;
         }
         return false;
@@ -843,7 +850,9 @@ public:
         }
         if (st != VISE_OK) {
             if (st == VISE_ERR_INTERNAL) {
-                on_fault(native_hash);
+                bool had_handle = false;
+                for (const auto& h : handles) had_handle = had_handle || h.valid();
+                on_fault(native_hash, had_handle);
             }
             if constexpr (!std::is_void_v<Ret>) {
                 return Ret{};
@@ -879,19 +888,19 @@ public:
             return false;
         }
         const vise_status_t st = vise::Host(host_).invoke_native(native_hash, nc);
-        if (st == VISE_ERR_INTERNAL) on_fault(native_hash);
+        if (st == VISE_ERR_INTERNAL) on_fault(native_hash, false);
         return st == VISE_OK;
     }
 
 private:
-    void on_fault(uint64_t native_hash) const noexcept {
-        const bool blocked = NativeGuard::instance().record_fault(native_hash);
+    void on_fault(uint64_t native_hash, bool had_handle_arg) const noexcept {
+        const bool blocked = NativeGuard::instance().record_fault(native_hash, had_handle_arg);
         if (host_ == nullptr) return;
         char buf[160];
         std::snprintf(buf, sizeof(buf),
-                      blocked ? "[larp-mod] guard: native 0x%016llX faulted %d times; switched off for this session"
+                      blocked ? "[larp-mod] guard: native 0x%016llX faulted too often; switched off for this session"
                               : "[larp-mod] guard: native 0x%016llX faulted; its entity handles will not be sent again",
-                      static_cast<unsigned long long>(native_hash), NativeGuard::kMaxFaultsPerNative);
+                      static_cast<unsigned long long>(native_hash));
         vise::Host(host_).log(blocked ? VISE_LOG_ERROR : VISE_LOG_WARN, buf);
     }
 

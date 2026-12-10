@@ -1208,7 +1208,7 @@ std::string offer_ped_spawn(uint64_t image_base,
 // larp-mod: a game native that faulted was interrupted halfway; calling it over and
 // over is what turns one bad argument into a crash. After this many faults the
 // handler is not called again for the rest of the session.
-constexpr int kMaxFaultsPerHandler = 3;
+constexpr int kMaxFaultsPerHandler = 10;  // last resort; the menu plugin stops sooner
 std::mutex g_faulted_handlers_mutex;
 std::unordered_map<void*, int> g_faulted_handlers;
 

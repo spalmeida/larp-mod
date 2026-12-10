@@ -5,6 +5,7 @@ namespace natives = vise_menu::natives;
 
 namespace {
 int g_calls_with_stale = 0;
+std::unordered_set<uint64_t> g_bad;
 int g_total_calls = 0;
 constexpr vise::NativeHandle kStale{0x39E37A60807504F5ull, 0x2020E6B1A923Full};
 constexpr vise::NativeHandle kAlive{0x39E37A60807504F5ull, 0x2023B6B1A9248ull};
@@ -15,6 +16,7 @@ constexpr uint64_t kFlaky = 0x2222222222222222ull;
 vise_status_t VISE_CALL fake_invoke(void*, uint64_t hash, vise_native_ctx_v1* c) {
     ++g_total_calls;
     if (hash == kFlaky) return VISE_ERR_INTERNAL;  // always faults, no handle args
+    if (c->arg_count >= 2 && g_bad.count(c->args[1]) != 0u) return VISE_ERR_INTERNAL;
     if (c->arg_count >= 2 && c->args[0] == kStale.lo && c->args[1] == kStale.hi) {
         ++g_calls_with_stale;
         return VISE_ERR_INTERNAL;  // what the trampoline returns after an access violation
@@ -65,12 +67,30 @@ int main() {
     (void)inv.call<bool>(kDoesEntityExist, doomed);
     check(g_total_calls == before_del, "handle of a deleted ped is never sent again");
 
-    // 5) A native that keeps faulting is switched off after 3 faults.
+    // 5) A few bad handles must NOT switch off DOES_ENTITY_EXIST for everything else.
+    for (uint64_t k = 1; k <= 3; ++k) {
+        g_bad.insert(0xBAD0000000000000ull + k);
+        (void)inv.call<bool>(kDoesEntityExist, vise::NativeHandle{0x39E37A60807504F5ull, 0xBAD0000000000000ull + k});
+    }
+    check(!natives::NativeGuard::instance().is_blocked(kDoesEntityExist), "3 bad handles do not switch DOES_ENTITY_EXIST off");
+    check(inv.call<bool>(kDoesEntityExist, kAlive), "live handles keep working after bad ones");
+
+    // 6) ...but a flood of bad handles is capped (last line of defence).
+    for (uint64_t k = 4; k <= 40; ++k) {
+        g_bad.insert(0xBAD0000000000000ull + k);
+        (void)inv.call<bool>(kDoesEntityExist, vise::NativeHandle{0x39E37A60807504F5ull, 0xBAD0000000000000ull + k});
+    }
+    check(natives::NativeGuard::instance().is_blocked(kDoesEntityExist), "flood of bad handles is capped");
+    check(natives::NativeGuard::instance().total_faults() == natives::NativeGuard::kMaxHandleFaultsPerNative,
+          "at most 8 handle faults ever reach the game");
+
+    // 7) A native that faults with no handle is switched off after 3 faults.
+    const uint64_t before_flaky = natives::NativeGuard::instance().total_faults();
     for (int i = 0; i < 50; ++i) inv.call<void>(kFlaky);
     check(natives::NativeGuard::instance().is_blocked(kFlaky), "flaky native switched off");
-    check(natives::NativeGuard::instance().total_faults() == 1 + 3, "only 4 faults ever reached the game");
+    check(natives::NativeGuard::instance().total_faults() - before_flaky == 3, "only 3 of 50 flaky calls reached the game");
 
-    // 6) One on-screen notice per burst.
+    // 8) One on-screen notice per burst.
     check(natives::NativeGuard::instance().take_notice(), "notice raised");
     check(!natives::NativeGuard::instance().take_notice(), "notice shown once");
 
