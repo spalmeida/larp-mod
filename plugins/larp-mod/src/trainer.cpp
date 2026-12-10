@@ -7490,6 +7490,40 @@ constexpr LarpModHide kLarpModHidden[] = {
     {"misc", "Clear Timecycle Modifier"},
     {"misc_diagnostics", "Active Luau Scripts"},
     {"teleport", "Saved Locations"},
+    // Same effect as another row (kept: the one named in the comment).
+    {"self", "Infinite Health"},                       // God Mode
+    {"self", "Infinite Breath"},                       // Never Drown (now sets both)
+    {"self", "Refill Armor (6-Zone)"},                 // Heal & Full Armor
+    {"vehicle", "Flip Upright Now"},                   // Flip Vehicle Upright
+    {"vehicle", "Speed Boost Now"},                    // Super Boost (Launch)
+    {"vehicle", "Headlights"},                         // veh_extras Headlights Mode
+    {"vehicle", "Hazard Lights"},                      // veh_extras Hazard Lights
+    {"vehicle", "Interior Light"},                     // veh_extras Interior Dome Light
+    {"vehicle", "Tag Spawned Vehicles on Minimap"},    // veh_spawn_opts
+    {"veh_favorites", "Star / Unstar Current Vehicle"},// vehicle Pin / Unpin
+    {"veh_mods", "Loadout Presets..."},                // main Kits Salvos
+    {"settings", "Speedometer HUD"},                   // vehicle Speedometer HUD
+    {"weapon", "Refill Current Ammo"},                 // Refill All Ammo
+    {"world_pop", "Clear Area Around Player (100m)"},  // Clear Everything (Radius)
+    {"world_pop", "Clear Ambient Traffic Now"},        // Clear Vehicles (Radius)
+    {"world_pop", "Clear All Ambient Peds Now"},       // Clear NPCs / Peds (Radius)
+    {"world_pop", "Quick Preset: Normal Population (1x)"}, // Reset Population Defaults
+    {"world_fx", "Stop All PostFX"},                   // Reset All Visual FX
+    {"camera_freecam", "Reset Gameplay Camera"},       // camera
+    {"camera_freecam", "Freeze World Time"},           // world_time Freeze Time
+    {"camera_freecam", "Hide Game HUD"},               // misc Hide HUD
+    {"misc_diagnostics", "Save Current Spot to Bookmarks"}, // teleport Saved Bookmarks
+    {"wardrobe_models", "Become Nearest NPC (1-Click)"},    // model_changer
+    {"wardrobe_models", "Copy Outfit from Nearest NPC"},    // wardrobe_customizer
+    {"wardrobe_models", "Restore Jason"},              // Protagonista: Switch to Jason
+    {"wardrobe_models", "Restore Lucia"},              // Protagonista: Switch to Lucia
+    {"model_changer", "Restore Jason"},
+    {"model_changer", "Restore Lucia"},
+    {"model_quick_picks", "Restore Original Protagonist"},  // model_changer
+    {"model_quick_picks", "Restore Jason"},
+    {"model_quick_picks", "Restore Lucia"},
+    {"obj_spawner", "Refresh Human-Scale World Props"},     // obj_live
+    {"obj_manage", "Delete All Spawned Objects"},           // obj_spawner
     // Debug-only probes.
     {"veh_extras", "Inspect Siren Status"},
     {"veh_extras", "Inspect Fuel & Nitrous"},
@@ -7547,8 +7581,6 @@ MenuPage Trainer::build_page_untranslated(const std::string& menu_id) {
         rows.insert(rows.begin(), make_submenu("Wanted Level", "Never wanted, police ignore, stars 0-6.", "wanted"));
     }
     if (p.id == "settings") {
-        rows.push_back(make_section("PERFIS"));
-        rows.push_back(make_submenu("Perfis", "Salvar, trocar entre variacoes ou voltar ao padrao.", "lm_profiles"));
         rows.push_back(make_section("DIAGNOSTICS"));
         rows.push_back(make_submenu("Live Diagnostics", "Position, region, vehicle and runtime readouts.", "misc_diagnostics"));
     }
@@ -8156,7 +8188,11 @@ MenuPage Trainer::build_self_page() {
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_stamina = v; }));
 
     p.rows.push_back(make_toggle("Never Drown", "Disables underwater drowning via PCF_DrownsInWater=211 (false).", st.never_drown,
-        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.never_drown = v; }));
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.never_drown = v;
+            self_.infinite_breath = v;  // larp-mod: one row, both effects
+        }));
 
     p.rows.push_back(make_toggle("Infinite Breath", "Resets underwater drowning timer continuously.", st.infinite_breath,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_breath = v; }));
@@ -8385,7 +8421,7 @@ MenuPage Trainer::build_protagonist_page() {
         "Switch to Jason",
         "Switches to Jason (player_jason 0x072B3FF4) if his live PersChar ped is spawned and ready.",
         [this]() {
-            enqueue([this]() { try_swap_protagonist_path_a(scarlett::kPersCharJason); });
+            restore_protagonist(false);
         },
         "0x072B3FF4"));
 
@@ -8393,7 +8429,7 @@ MenuPage Trainer::build_protagonist_page() {
         "Switch to Lucia",
         "Switches to Lucia (player_lucia 0xD058819F) if her live PersChar ped is spawned and ready.",
         [this]() {
-            enqueue([this]() { try_swap_protagonist_path_a(scarlett::kPersCharLucia); });
+            restore_protagonist(true);
         },
         "0xD058819F"));
 
@@ -10775,7 +10811,7 @@ MenuPage Trainer::build_weapon_loadouts_page() {
     p.rows.push_back(make_section("CUSTOM WEAPON LOADOUT"));
 
     p.rows.push_back(make_action(
-        "Save Current Loadout",
+        "Save Current Weapon Loadout",
         "Captures up to 6 currently carried verified 1.0.2.1 weapons for 1-click re-equip.",
         [this]() {
             enqueue([this]() {
