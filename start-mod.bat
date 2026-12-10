@@ -24,30 +24,31 @@ $bin     = Join-Path $larp 'bin'
 $launch  = "$env:LARPMOD_INICIAR".Trim() -ne '0'
 
 function Say([string]$m) { Write-Host "[larp-mod] $m" }
+function Fail([string]$m) { Write-Host "[larp-mod] $m" -ForegroundColor Yellow; exit 1 }
 
 # ------------------------------------------------------------------ git
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw 'Git nao encontrado. Instale o Git for Windows (https://git-scm.com) e rode de novo.'
+    Fail 'Git nao encontrado. Instale o Git for Windows (https://git-scm.com) e rode de novo.'
 }
 if (Test-Path (Join-Path $repo '.git')) {
     Say 'Atualizando o mod...'
     git -C $repo pull --ff-only
-    if ($LASTEXITCODE) { throw 'git pull falhou (alteracoes locais na pasta larp-mod?).' }
+    if ($LASTEXITCODE) { Fail 'git pull falhou (alteracoes locais na pasta larp-mod?).' }
 } else {
-    if (Test-Path $repo) { throw "A pasta '$repo' existe mas nao e o repositorio do larp-mod. Renomeie ou apague e rode de novo." }
+    if (Test-Path $repo) { Fail "A pasta '$repo' existe mas nao e o repositorio do larp-mod. Renomeie ou apague e rode de novo." }
     Say 'Baixando o mod (repositorio privado: o Git pode pedir login do GitHub)...'
     git clone $RepoUrl $repo
-    if ($LASTEXITCODE) { throw 'git clone falhou. Confira o login do GitHub e o acesso ao repositorio.' }
+    if ($LASTEXITCODE) { Fail 'git clone falhou. Confira o login do GitHub e o acesso ao repositorio.' }
 }
 
 # ------------------------------------------------------------------ install
 $src = Join-Path $repo 'dist\bin'
-if (-not (Test-Path (Join-Path $src 'plugins\larp-mod.asi'))) { throw "Pacote incompleto em '$src'." }
+if (-not (Test-Path (Join-Path $src 'plugins\larp-mod.asi'))) { Fail "Pacote incompleto em '$src'." }
 if (-not (Test-Path (Join-Path $bin 'larp.exe'))) {
-    throw "larp nao encontrado em '$bin'. Rode o Iniciar-Larp.bat uma vez para instalar o jogo e depois rode este."
+    Fail "larp nao encontrado em '$bin'. Rode o Iniciar-Larp.bat uma vez para instalar o jogo e depois rode este."
 }
 if (Get-Process larp -ErrorAction SilentlyContinue) {
-    throw 'O larp esta aberto. Feche o jogo e rode de novo.'
+    Fail 'O larp esta aberto. Feche o jogo e rode de novo.'
 }
 
 # Another loader may already use xinput1_4.dll: keep it as a backup instead of overwriting it.
@@ -75,7 +76,7 @@ Say 'No jogo: F11 ou RB + D-pad Esquerda abre o menu.'
 # ------------------------------------------------------------------ launch
 if (-not $launch) { exit 0 }
 $iniciar = Join-Path $batDir 'Iniciar-Larp.bat'
-if (-not (Test-Path $iniciar)) { throw "Iniciar-Larp.bat nao encontrado em '$batDir'." }
+if (-not (Test-Path $iniciar)) { Fail "Iniciar-Larp.bat nao encontrado em '$batDir'." }
 Say 'Abrindo o jogo...'
 & cmd /c "`"$iniciar`""
 exit $LASTEXITCODE
