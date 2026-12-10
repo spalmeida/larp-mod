@@ -1126,6 +1126,9 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
     uptime_seconds_ += dt;
+    if (natives::NativeGuard::instance().take_notice()) {
+        notify("Proteção do larp-mod: uma ação inválida foi bloqueada para o jogo não travar.");
+    }
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
         clear_crash_guard();
     }

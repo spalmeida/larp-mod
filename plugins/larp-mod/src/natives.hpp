@@ -5,7 +5,12 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <string_view>
 #include <type_traits>
 
@@ -673,6 +678,106 @@ struct alignas(16) AlignedHandle {
 static_assert(alignof(AlignedHandle) == 16 && sizeof(AlignedHandle) == 16,
               "AlignedHandle must be 16-byte aligned for 16B DELETE_PED zeroing");
 
+// ---------------------------------------------------------------------------
+// larp-mod crash guard.
+//
+// A native that faults was interrupted halfway through game code, which can leave
+// the game's own state broken; calling it again the same way is how a single bad
+// handle turns into a crash. So:
+//  * every entity handle that was an argument of a faulting call is poisoned and is
+//    never sent to the game again (the call returns "nothing" instead);
+//  * a native that faults kMaxFaultsPerNative times is switched off for the session.
+// ---------------------------------------------------------------------------
+class NativeGuard {
+public:
+    static constexpr int kMaxFaultsPerNative = 3;
+    static constexpr std::size_t kMaxPoisoned = 4096u;
+
+    static NativeGuard& instance() noexcept {
+        static NativeGuard g;
+        return g;
+    }
+
+    [[nodiscard]] bool is_poisoned(const vise::NativeHandle& h) const noexcept {
+        if (!h.valid()) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        return poisoned_.count(key(h)) != 0u;
+    }
+
+    [[nodiscard]] bool is_blocked(uint64_t native_hash) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return blocked_.count(native_hash) != 0u;
+    }
+
+    void poison(const vise::NativeHandle& h) noexcept {
+        if (!h.valid()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (poisoned_.size() < kMaxPoisoned) poisoned_.insert(key(h));
+    }
+
+    // Returns true when this fault switched the native off.
+    bool record_fault(uint64_t native_hash) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++total_faults_;
+        pending_notice_ = true;
+        const int n = ++faults_[native_hash];
+        if (n >= kMaxFaultsPerNative && blocked_.insert(native_hash).second) {
+            return true;
+        }
+        return false;
+    }
+
+    // One on-screen notice per burst of faults; the menu polls this.
+    [[nodiscard]] bool take_notice() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        const bool n = pending_notice_;
+        pending_notice_ = false;
+        return n;
+    }
+
+    [[nodiscard]] uint64_t total_faults() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return total_faults_;
+    }
+
+private:
+    struct PairHash {
+        std::size_t operator()(const std::pair<uint64_t, uint64_t>& p) const noexcept {
+            return std::hash<uint64_t>{}(p.first * 0x9E3779B97F4A7C15ull ^ p.second);
+        }
+    };
+    static std::pair<uint64_t, uint64_t> key(const vise::NativeHandle& h) noexcept { return {h.lo, h.hi}; }
+
+    mutable std::mutex mu_;
+    std::unordered_set<std::pair<uint64_t, uint64_t>, PairHash> poisoned_;
+    std::unordered_set<uint64_t> blocked_;
+    std::unordered_map<uint64_t, int> faults_;
+    uint64_t total_faults_ = 0u;
+    bool pending_notice_ = false;
+};
+
+// Entity handles an argument carries: a handle by value, or the AlignedHandle buffer
+// the DELETE_* natives take by pointer (read before the call: they zero it).
+template <typename T>
+[[nodiscard]] inline vise::NativeHandle guard_arg_handle(const T& value) noexcept {
+    using V = std::decay_t<T>;
+    if constexpr (std::is_same_v<V, vise::NativeHandle>) {
+        return value;
+    } else if constexpr (std::is_same_v<V, AlignedHandle*> || std::is_same_v<V, const AlignedHandle*>) {
+        return value != nullptr ? value->to_handle() : vise::NativeHandle{};
+    } else {
+        return vise::NativeHandle{};
+    }
+}
+
+[[nodiscard]] constexpr bool guard_is_delete_native(uint64_t h) noexcept {
+    return h == 0x42E65B68B32C7387ULL    // ENTITY::DELETE_ENTITY
+        || h == 0x18DF83E9A16B15F6ULL    // ENTITY::DELETE_ENTITY_DEFERRED
+        || h == 0x066C9A3A33F10EBFULL    // PED::DELETE_PED
+        || h == 0x78DD3D9C6CE6EBD9ULL    // OBJECT::DELETE_OBJECT
+        || h == 0x73B58F071DF56F62ULL;   // VEHICLE::DELETE_VEHICLE
+}
+
 class Invoker {
 public:
     void bind(const vise_host_api_v1* host) noexcept {
@@ -716,9 +821,30 @@ public:
                 return;
             }
         }
+        auto& guard = NativeGuard::instance();
+        const std::array<vise::NativeHandle, sizeof...(Args) + 1u> handles{guard_arg_handle(args)..., vise::NativeHandle{}};
+        bool poisoned_arg = false;
+        for (const auto& h : handles) {
+            if (guard.is_poisoned(h)) { poisoned_arg = true; break; }
+        }
+        if (guard.is_blocked(native_hash) || poisoned_arg) {
+            if constexpr (!std::is_void_v<Ret>) {
+                return Ret{};
+            } else {
+                return;
+            }
+        }
         vise::NativeCall nc{};
         (push_arg(nc, args), ...);
-        if (vise::Host(host_).invoke_native(native_hash, nc) != VISE_OK) {
+        const vise_status_t st = vise::Host(host_).invoke_native(native_hash, nc);
+        // A deleted entity's handle is dead from now on: never send it to the game again.
+        if (guard_is_delete_native(native_hash) || st == VISE_ERR_INTERNAL) {
+            for (const auto& h : handles) guard.poison(h);
+        }
+        if (st != VISE_OK) {
+            if (st == VISE_ERR_INTERNAL) {
+                on_fault(native_hash);
+            }
             if constexpr (!std::is_void_v<Ret>) {
                 return Ret{};
             } else {
@@ -749,13 +875,26 @@ public:
     }
 
     bool call_raw(uint64_t native_hash, vise::NativeCall& nc) const noexcept {
-        if (!ready()) {
+        if (!ready() || NativeGuard::instance().is_blocked(native_hash)) {
             return false;
         }
-        return vise::Host(host_).invoke_native(native_hash, nc) == VISE_OK;
+        const vise_status_t st = vise::Host(host_).invoke_native(native_hash, nc);
+        if (st == VISE_ERR_INTERNAL) on_fault(native_hash);
+        return st == VISE_OK;
     }
 
 private:
+    void on_fault(uint64_t native_hash) const noexcept {
+        const bool blocked = NativeGuard::instance().record_fault(native_hash);
+        if (host_ == nullptr) return;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      blocked ? "[larp-mod] guard: native 0x%016llX faulted %d times; switched off for this session"
+                              : "[larp-mod] guard: native 0x%016llX faulted; its entity handles will not be sent again",
+                      static_cast<unsigned long long>(native_hash), NativeGuard::kMaxFaultsPerNative);
+        vise::Host(host_).log(blocked ? VISE_LOG_ERROR : VISE_LOG_WARN, buf);
+    }
+
     const vise_host_api_v1* host_ = nullptr;
 };
 

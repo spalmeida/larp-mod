@@ -1205,12 +1205,43 @@ std::string offer_ped_spawn(uint64_t image_base,
     return {};
 }
 
+// larp-mod: a game native that faulted was interrupted halfway; calling it over and
+// over is what turns one bad argument into a crash. After this many faults the
+// handler is not called again for the rest of the session.
+constexpr int kMaxFaultsPerHandler = 3;
+std::mutex g_faulted_handlers_mutex;
+std::unordered_map<void*, int> g_faulted_handlers;
+
+bool handler_switched_off(void* handler) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_faulted_handlers_mutex);
+    const auto it = g_faulted_handlers.find(handler);
+    return it != g_faulted_handlers.end() && it->second >= kMaxFaultsPerHandler;
+}
+
+void count_handler_fault(void* handler) noexcept
+{
+    int n = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_faulted_handlers_mutex);
+        n = ++g_faulted_handlers[handler];
+    }
+    if (n == kMaxFaultsPerHandler) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "native handler %p faulted %d times; switched off for this session",
+                      handler, kMaxFaultsPerHandler);
+        log_runtime_message(VISE_LOG_ERROR, buf);
+    }
+}
+
 vise_status_t live_gta6_native_trampoline(void* user,
                                           vise::core::NativeCallContext& ctx) noexcept
 {
     const auto handler = reinterpret_cast<Gta6NativeHandlerFn>(user);
     if (!handler)
         return VISE_ERR_INTERNAL;
+    if (handler_switched_off(user))
+        return VISE_ERR_UNAVAILABLE;
     if (!has_valid_title_thread_tls())
         return VISE_ERR_UNAVAILABLE;
 
@@ -1243,6 +1274,7 @@ vise_status_t live_gta6_native_trampoline(void* user,
     const auto report = vise::core::invoke_guarded(invoke_gta6_native_thunk, &invoke_ctx);
     if (report.faulted) {
         log_runtime_fault("live native trampoline faulted", user, report);
+        count_handler_fault(user);
         return VISE_ERR_INTERNAL;
     }
 
