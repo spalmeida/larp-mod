@@ -1,0 +1,716 @@
+#pragma once
+
+#include "natives.hpp"
+#include "object_ped_catalog.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vise_menu::scarlett {
+
+// Locates the mapped GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) image
+// in the current process address space by validating its PE64 signature, image
+// size (0x0B06D000), and COFF timestamp (0x6AF783D4). Returns 0 if not loaded.
+[[nodiscard]] uintptr_t game_image_base() noexcept;
+
+// Checks whether (game_image_base() + rva) lies in committed executable memory
+// belonging to the mapped game image.
+[[nodiscard]] bool is_exec_rva(uintptr_t rva) noexcept;
+
+// ---------------------------------------------------------------------------
+// Player Currency Buckets (GTA VI 1.0.2.1 local player CInventory CURRENCY_CASH)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kCurrencyCashHash           = 0x7C407083u; // joaat32("CURRENCY_CASH")
+inline constexpr uint32_t kPathsetPlayerCurrency      = 0x96F2DE61u; // joaat32("PATHSET_PLAYER_CURRENCY") - Wallet
+inline constexpr uint32_t kPathsetPlayerCurrencyBank  = 0x545AA73Au; // joaat32("PATHSET_PLAYER_CURRENCY_BANK") - Bank
+inline constexpr uint32_t kPathsetPlayerCurrencyStash = 0xA1768710u; // joaat32("PATHSET_PLAYER_CURRENCY_STASH") - Stash
+
+enum class CashBucket : int {
+    Wallet = 0,
+    Bank   = 1,
+    Stash  = 2,
+    Count  = 3,
+};
+
+[[nodiscard]] constexpr uint32_t cash_bucket_pathset_hash(CashBucket bucket) noexcept {
+    switch (bucket) {
+        case CashBucket::Bank:  return kPathsetPlayerCurrencyBank;
+        case CashBucket::Stash: return kPathsetPlayerCurrencyStash;
+        case CashBucket::Wallet:
+        default:                return kPathsetPlayerCurrency;
+    }
+}
+
+[[nodiscard]] constexpr const char* cash_bucket_name(CashBucket bucket) noexcept {
+    switch (bucket) {
+        case CashBucket::Bank:  return "Bank";
+        case CashBucket::Stash: return "Stash";
+        case CashBucket::Wallet:
+        default:                return "Wallet";
+    }
+}
+
+[[nodiscard]] bool read_cash_bucket(CashBucket bucket, int64_t& out_amount) noexcept;
+[[nodiscard]] bool read_cash_bucket_native(const natives::Invoker& inv,
+                                           vise::NativeHandle ped,
+                                           CashBucket bucket,
+                                           int64_t& out_amount) noexcept;
+[[nodiscard]] bool set_cash_bucket(CashBucket bucket, int64_t new_amount, int64_t& out_actual) noexcept;
+[[nodiscard]] bool add_cash_bucket(CashBucket bucket, int64_t delta, int64_t& out_actual) noexcept;
+
+[[nodiscard]] bool read_wallet_cash(int64_t& out_amount) noexcept;
+[[nodiscard]] bool set_wallet_cash(int64_t new_amount, int64_t& out_actual) noexcept;
+[[nodiscard]] bool add_wallet_cash(int64_t delta, int64_t& out_actual) noexcept;
+
+// ---------------------------------------------------------------------------
+// Vehicle Spawner & Pool Inspection (GTA VI 1.0.2.1 async Scarlett spawner)
+// ---------------------------------------------------------------------------
+struct VehiclePoolSnapshot {
+    uintptr_t storage = 0;
+    uint32_t stride = 0;
+    uint32_t capacity = 0;
+    uintptr_t slots = 0;
+    uint32_t mask = 0;
+    std::vector<uint32_t> states;
+};
+
+[[nodiscard]] bool vehicle_spawner_ready() noexcept;
+[[nodiscard]] bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept;
+
+// Submits a Scarlett 0xC0-byte vehicle creation request (heading in radians).
+// Returns true if the game accepted the request (out_status == 5).
+[[nodiscard]] bool submit_vehicle_create(uint64_t model_hash,
+                                         vise::Vec3 pos,
+                                         float heading_rad,
+                                         uint32_t& out_request_id,
+                                         int& out_status) noexcept;
+
+// Compares current vehicle pool against `before` and returns:
+//   -1 if pool moved/invalid, 0 if still pending, 1 if unique match found, 2 if ambiguous.
+[[nodiscard]] int find_spawned_vehicle(const natives::Invoker& inv,
+                                       const VehiclePoolSnapshot& before,
+                                       uint64_t model_hash,
+                                       vise::Vec3 target_pos,
+                                       vise::NativeHandle& out_vehicle) noexcept;
+
+// Finds the closest empty vehicle within max_distance meters of player_pos.
+[[nodiscard]] bool find_nearest_empty_vehicle(const natives::Invoker& inv,
+                                              vise::Vec3 player_pos,
+                                              float max_distance,
+                                              vise::NativeHandle& out_vehicle) noexcept;
+
+// SEH-guarded walk of g_RawVehiclePool (0x0ABBE8C8) returning vehicles within max_distance
+// meters of center (excluding exclude_vehicle). Offline-safe (returns empty when image not mapped).
+[[nodiscard]] std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv,
+                                                                   vise::Vec3 center,
+                                                                   float max_distance,
+                                                                   vise::NativeHandle exclude_vehicle = {},
+                                                                   size_t max_results = 256u) noexcept;
+
+// Safely unpacks a RAGE 9 managed scrArray* written into raw_buf[0] by
+// Returns true if a valid managed array header was decoded (even if count == 0).
+[[nodiscard]] bool scan_managed_entity_array(const uint64_t* raw_buf,
+                                             std::vector<vise::NativeHandle>& out,
+                                             size_t cap = 256u) noexcept;
+
+// Unlocks doors (lock state = 1) and clears hotwire state flags on a vehicle.
+void unlock_and_clear_hotwire(const natives::Invoker& inv,
+                              vise::NativeHandle vehicle) noexcept;
+
+// ---------------------------------------------------------------------------
+// Single-Weapon Inventory Acquisition (GTA VI 1.0.2.1 inventory transaction)
+// ---------------------------------------------------------------------------
+[[nodiscard]] bool weapon_acquire_ready() noexcept;
+[[nodiscard]] bool submit_weapon_acquire(vise::NativeHandle ped,
+                                         uint32_t weapon_key,
+                                         uint32_t ammo_quantity) noexcept;
+
+// ---------------------------------------------------------------------------
+// Entity Visibility (SET_ENTITY_ALPHA + visibility component safe wrapper)
+// ---------------------------------------------------------------------------
+[[nodiscard]] bool set_entity_visibility_safe(const natives::Invoker& inv,
+                                              vise::NativeHandle entity,
+                                              bool visible) noexcept;
+
+// ---------------------------------------------------------------------------
+// Per-Frame CPlayerInfo+0x14 Reset Flags (GTA VI 1.0.2.1)
+//   0x01 = Explosive Ammo, 0x02 = Fire Ammo, 0x04 = Explosive Melee, 0x08 = Super Jump.
+// ---------------------------------------------------------------------------
+inline constexpr uint8_t kPlayerResetExplosiveAmmo  = 0x01u;
+inline constexpr uint8_t kPlayerResetFireAmmo       = 0x02u;
+inline constexpr uint8_t kPlayerResetExplosiveMelee = 0x04u;
+inline constexpr uint8_t kPlayerResetSuperJump      = 0x08u;
+
+[[nodiscard]] bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcept;
+
+// Writes ped animation/root-motion move rate directly into CPed move component (+0x1D1C float, +0x1D20 latch)
+// via CPedECS getter 0x04D9F7C0, bypassing SET_PED_MOVE_RATE_OVERRIDE's 1.15f reject guard in 1.0.2.1.
+// Passing active=false clears +0x1D20 and resets +0x1D1C to 1.0f.
+[[nodiscard]] bool set_ped_move_rate_unclamped(vise::NativeHandle ped,
+                                               float rate,
+                                               bool active) noexcept;
+
+// ---------------------------------------------------------------------------
+// Protagonist Switcher (GTA VI 1.0.2.1 Jason <-> Lucia PersChar constants)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kPersCharJason = 0x072B3FF4u; // joaat32("player_jason")
+inline constexpr uint32_t kPersCharLucia = 0xD058819Fu; // joaat32("player_lucia")
+
+[[nodiscard]] constexpr const char* protagonist_name_from_hash(uint32_t perschar_hash) noexcept {
+    if (perschar_hash == kPersCharJason) {
+        return "Jason";
+    }
+    if (perschar_hash == kPersCharLucia) {
+        return "Lucia";
+    }
+    return "";
+}
+
+// SEH-guarded read of g_bPlayerSwitchInProgress (game_scarlett_master.exe + 0x0A9515A0).
+// Returns false if the game image is not mapped or address is unreadable.
+[[nodiscard]] bool read_player_switch_in_progress(uint8_t& out_in_progress) noexcept;
+
+// ---------------------------------------------------------------------------
+// Clock Pause Safety Wrapper (GTA VI 1.0.2.1 CLOCK::PAUSE_CLOCK guard)
+// CLOCK::PAUSE_CLOCK (0x03CD53C0 -> 0x03CE0480 -> 0x029974E0) acquires the
+// global native mutex (0x14AAD44E0), calls GetCurrentGtaScriptHandler
+// (0x00A54D90), and dereferences [handler + 0x123] at +0x29974E8 WITHOUT a
+// null check. Calling it when 0x00A54D90 returns nullptr faults (0xC0000005
+// reading 0x123) and leaks the native lock.
+// ---------------------------------------------------------------------------
+enum class ClockPauseRoute : uint8_t {
+    Native = 0,           // Valid script handler present (or offline/non-1.0.2.1 host)
+    DirectGlobalFlag = 1, // 1.0.2.1 mapped, but script handler is null/unavailable: write g_clockPaused (0x092E0031)
+};
+
+[[nodiscard]] constexpr ClockPauseRoute select_clock_pause_route(
+    bool game_image_mapped,
+    bool script_handler_probe_ready,
+    bool has_script_handler) noexcept {
+    if (!game_image_mapped) {
+        return ClockPauseRoute::Native;
+    }
+    if (script_handler_probe_ready && has_script_handler) {
+        return ClockPauseRoute::Native;
+    }
+    return ClockPauseRoute::DirectGlobalFlag;
+}
+
+// Safely pauses or resumes the in-game clock. Calls CLOCK::PAUSE_CLOCK when a
+// valid GtaScriptHandler is active (or on offline/non-1.0.2.1 hosts); otherwise
+// writes g_clockPaused (game_scarlett_master.exe + 0x092E0031) directly under SEH.
+[[nodiscard]] bool set_clock_paused_safe(const natives::Invoker& inv, bool paused) noexcept;
+
+// ---------------------------------------------------------------------------
+// Ped Script Lock Table Direct Unlock (GTA VI 1.0.2.1 CPed lock component)
+// On 1.0.2.1, FREEZE_ENTITY_POSITION (kind 0) and SET_ENTITY_COLLISION (kind 2)
+// on CPeds insert per-script-thread tokens (tid, 0x48391B87) into a SwissTable
+// at (0x051CCAF0(cped) + 0x10). Calling the native unlock from a different
+// script thread (or when tid == 0 vs non-zero) misses the key and leaves the
+// ped frozen or collision-disabled permanently. Calling LockTable::Remove
+// (0x019D0A70) directly with the exact packed key removes the entry safely
+// under the game's internal mutex regardless of current script thread.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kPedScriptLockSourceHash = 0x48391B87u;
+
+enum class PedLockKind : int32_t {
+    Freeze = 0,
+    Collision = 2,
+};
+
+[[nodiscard]] constexpr uint64_t pack_ped_lock_key(
+    uint32_t thread_id,
+    uint32_t source_hash = kPedScriptLockSourceHash) noexcept {
+    return (static_cast<uint64_t>(source_hash) << 32u) | static_cast<uint64_t>(thread_id);
+}
+
+// Removes script-sourced locks (source_hash = 0x48391B87) for `kind` on `ped`:
+// always tries `owner_tid` (if `has_owner_tid`), `cur_tid`, and `0`, and when
+// `drain_all_script_locks` is true also scans the bucket read-only under SEH
+// and removes every remaining (tid, 0x48391B87) entry via LockTable::Remove.
+// Returns true when the 1.0.2.1 ped lock table was resolved and processed.
+[[nodiscard]] bool clear_ped_script_lock(vise::NativeHandle ped,
+                                         PedLockKind kind,
+                                         bool has_owner_tid,
+                                         int32_t owner_tid,
+                                         int32_t cur_tid,
+                                         bool drain_all_script_locks = true) noexcept;
+
+// ---------------------------------------------------------------------------
+// Vehicle Mod Parts (GTA VI 1.0.2.1 binary-verified slot & item JOAAT32 hashes)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kNitrousCategoryHash = 0xCF237743u; // joaat32("BOOST")
+inline constexpr uint32_t kNitrousPartHash     = 0x587B20F4u; // joaat32("NITROUS_BOOST_BASIC")
+inline constexpr uint32_t kTrackerSlotHash     = 0x8C570222u; // joaat32("TRACKER")
+inline constexpr uint32_t kBasicTrackerHash    = 0x8BC8BE8Du; // joaat32("BASIC_TRACKER")
+inline constexpr uint32_t kTrackerTier2Hash    = 0x3A402C7Eu; // binary-verified TRACKER tier 2
+inline constexpr uint32_t kAdvancedTrackerHash = 0xBCD8A25Fu; // joaat32("ADVANCED_TRACKER")
+inline constexpr uint32_t kTrackerTier4Hash    = 0x2147F71Cu; // binary-verified TRACKER tier 4
+inline constexpr uint32_t kMilitaryTrackerHash = 0x6CFDDD3Eu; // joaat32("MILITARY_TRACKER")
+
+struct VerifiedModPart {
+    uint32_t hash;
+    uint32_t slot_hash;
+    const char* internal_name;
+    const char* display_name;
+    const char* description;
+};
+
+inline constexpr std::array<VerifiedModPart, 6> kVerifiedModParts = {{
+    {kNitrousPartHash,     kNitrousCategoryHash, "NITROUS_BOOST_BASIC", "Nitrous Boost (Basic)", "Installs binary-verified 1.0.2.1 nitrous boost part in BOOST slot."},
+    {kBasicTrackerHash,    kTrackerSlotHash,     "BASIC_TRACKER",       "Basic Tracker (Tier 1)", "Installs binary-verified 1.0.2.1 Tier 1 tracker (flag 0x2000)."},
+    {kTrackerTier2Hash,    kTrackerSlotHash,     "TRACKER_TIER_2",      "Tracker Tier 2 (0x3A402C7E)", "Installs binary-verified 1.0.2.1 Tier 2 tracker (flag 0x4000)."},
+    {kAdvancedTrackerHash, kTrackerSlotHash,     "ADVANCED_TRACKER",    "Advanced Tracker (Tier 3)", "Installs binary-verified 1.0.2.1 Tier 3 tracker (flag 0x8000)."},
+    {kTrackerTier4Hash,    kTrackerSlotHash,     "TRACKER_TIER_4",      "Tracker Tier 4 (0x2147F71C)", "Installs binary-verified 1.0.2.1 Tier 4 tracker (flag 0x10000)."},
+    {kMilitaryTrackerHash, kTrackerSlotHash,     "MILITARY_TRACKER",    "Military Tracker (Tier 5)", "Installs binary-verified 1.0.2.1 Tier 5 tracker (flag 0x20000)."},
+}};
+
+[[nodiscard]] constexpr const char* mod_part_name_from_hash(uint32_t part_hash) noexcept {
+    for (const auto& part : kVerifiedModParts) {
+        if (part.hash == part_hash) {
+            return part.display_name;
+        }
+    }
+    return "";
+}
+
+[[nodiscard]] bool read_vehicle_mod_part(vise::NativeHandle vehicle,
+                                         uint32_t category_hash,
+                                         uint32_t& out_part_hash) noexcept;
+
+// ---------------------------------------------------------------------------
+// Verified 1.0.2.1 Vehicle Paints, Window Tints & Cosmetic Trait Catalogs
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kSlotPaint1         = 0xFDB508CBu; // PAINT1_COLOUR
+inline constexpr uint32_t kSlotPaint2         = 0x96853611u; // PAINT2_COLOUR
+inline constexpr uint32_t kSlotPaint3         = 0x5A3D8325u; // PAINT3_COLOUR
+inline constexpr uint32_t kSlotPaintSecondary = 0x32A87BF6u; // Paired secondary/accent paint slot
+
+inline constexpr uint32_t kTraitPaint         = 0x03u; // 0xC679DB7E
+inline constexpr uint32_t kTraitPlateText     = 0x48u; // 0xEE1C7E33
+inline constexpr uint32_t kTraitPlateStyle    = 0x49u; // 0xB967E648
+inline constexpr uint32_t kTraitWindowTint    = 0x86u; // 0xF67067EF
+
+struct VehiclePaintPreset {
+    const char* name;
+    const char* description;
+    uint8_t primary_r;
+    uint8_t primary_g;
+    uint8_t primary_b;
+    uint8_t secondary_r;
+    uint8_t secondary_g;
+    uint8_t secondary_b;
+};
+
+inline constexpr std::array<VehiclePaintPreset, 8> kVehiclePaintPresets = {{
+    {"Vice Sunset",      "Leonida magenta-pink primary with warm sunset orange accent.", 255, 62, 142, 255, 158, 44},
+    {"Midnight Chrome",  "Deep midnight steel primary with crisp silver-chrome accent.", 26, 34, 51, 200, 214, 232},
+    {"Matte Stealth",    "Low-sheen charcoal primary with dark graphite secondary.",     22, 24, 29, 36, 40, 48},
+    {"Pearlescent Cyan", "Oceanic indigo primary with electric Vice cyan secondary.",    13, 76, 115, 46, 232, 255},
+    {"Neon Blue",        "Vibrant neon cobalt primary with bright aqua accent.",         10, 102, 255, 0, 229, 255},
+    {"Classic Red",      "Iconic Rosso Corsa red primary with jet black secondary.",     200, 29, 37, 30, 30, 36},
+    {"Leonida Emerald",  "Rich tropical emerald primary with champagne gold accent.",    20, 138, 82, 212, 175, 55},
+    {"Sunset Gold",      "Metallic gold primary with deep espresso-bronze secondary.",   230, 168, 23, 32, 26, 20},
+}};
+
+struct PaintModItem {
+    uint32_t mod_item_hash = 0u;
+    uint32_t slot_hash = 0u;
+    uint8_t r = 0u;
+    uint8_t g = 0u;
+    uint8_t b = 0u;
+};
+
+// Pure helper: selects the PaintModItem closest to (r, g, b) in Euclidean RGB space,
+// preferring items matching preferred_slot_hash when non-zero.
+[[nodiscard]] bool find_closest_paint_mod_item(const std::vector<PaintModItem>& items,
+                                               uint8_t target_r,
+                                               uint8_t target_g,
+                                               uint8_t target_b,
+                                               uint32_t preferred_slot_hash,
+                                               uint32_t& out_mod_item_hash) noexcept;
+
+// SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for trait 0x03
+// paint items and resolving their RGB via VEHICLE::_GET_PURCHASABLE_PAINT_RGB (0xCC9674C536710C5C).
+[[nodiscard]] std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv) noexcept;
+
+// SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for any CModItemInfo
+// carrying `trait_id` (e.g. kTraitWindowTint = 0x86, kTraitPlateStyle = 0x49).
+[[nodiscard]] std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept;
+
+// ---------------------------------------------------------------------------
+// Verified 1.0.2.1 Radio & AnimPostFX Hashes
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kRadioStationOffHash     = 0x077E9145u; // joaat32("OFF")
+inline constexpr uint32_t kPostFxNightVision       = 0xBA6F5E18u; // NightVision stack hash
+inline constexpr uint32_t kPostFxThermalVision     = 0x26B87DACu; // ThermalVision stack hash
+inline constexpr uint32_t kPostFxCamPushInNeutral  = 0x15B714F1u; // joaat32("CamPushInNeutral")
+inline constexpr uint32_t kPostFxPlayerImpactFall  = 0x4C70DCAAu; // joaat32("PlayerImpactFall")
+inline constexpr uint32_t kPostFxSwitchHudIn       = 0xB2895E1Bu; // joaat32("SwitchHUDIn")
+
+struct VerifiedPostFxEntry {
+    uint32_t stack_hash;
+    const char* name;
+    const char* display_name;
+    const char* description;
+};
+
+inline constexpr std::array<VerifiedPostFxEntry, 5> kVerifiedPostFxPresets = {{
+    {kPostFxNightVision,      "NightVision",      "NightVision",      "Binary-verified 1.0.2.1 NightVision AnimPostFX stack (0xBA6F5E18)."},
+    {kPostFxThermalVision,    "ThermalVision",    "ThermalVision",    "Binary-verified 1.0.2.1 ThermalVision AnimPostFX stack (0x26B87DAC)."},
+    {kPostFxCamPushInNeutral, "CamPushInNeutral", "CamPushInNeutral", "Binary-verified 1.0.2.1 camera push-in AnimPostFX stack (0x15B714F1)."},
+    {kPostFxPlayerImpactFall, "PlayerImpactFall", "PlayerImpactFall", "Binary-verified 1.0.2.1 fall impact AnimPostFX stack (0x4C70DCAA)."},
+    {kPostFxSwitchHudIn,      "SwitchHUDIn",      "SwitchHUDIn",      "Binary-verified 1.0.2.1 character-switch HUD AnimPostFX stack (0xB2895E1B)."},
+}};
+
+// ---------------------------------------------------------------------------
+// Verified 1.0.2.1 Vehicle Light-Group Hashes (CVehicleECS_C1C / _SET_LIGHTS_STATE)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kLightGroupHeadlights     = 0xC6A2C4F2u; // .rdata:0x06700B88 Headlights / low beams
+inline constexpr uint32_t kLightGroupFullbeam       = 0xE3A0BAC9u; // .rdata:0x06700B8C Fullbeam / high beams
+inline constexpr uint32_t kLightGroupAuxDrl         = 0x3EDD8F5Cu; // .rdata:0x066CEA34 Aux / DRL / parking lights
+inline constexpr uint32_t kLightGroupBrake          = 0x6D5BC0DCu; // .rdata:0x06700B7C Brake lights
+inline constexpr uint32_t kLightGroupIndicatorLeft  = 0xE91D4563u; // .rdata:0x06700B84 Left turn indicator
+inline constexpr uint32_t kLightGroupIndicatorRight = 0xF9C8D7FCu; // .rdata:0x066CEA30 Right turn indicator
+inline constexpr uint32_t kLightGroupInterior       = 0xBD3F844Bu; // .rdata:0x06700B78 Interior cabin light
+inline constexpr uint32_t kLightGroupTaxi           = 0x5D24F2B3u; // .rdata:0x066CEA00 Taxi roof light
+
+struct VerifiedLightGroup {
+    uint32_t hash;
+    const char* display_name;
+    const char* description;
+};
+
+inline constexpr std::array<VerifiedLightGroup, 8> kVerifiedLightGroups = {{
+    {kLightGroupHeadlights,     "Light Group: Headlights",      "Overrides verified Headlights / Low Beams group (0xC6A2C4F2) via _SET_LIGHTS_STATE."},
+    {kLightGroupFullbeam,       "Light Group: High Beams",      "Overrides verified Fullbeam / High Beams group (0xE3A0BAC9) via _SET_LIGHTS_STATE."},
+    {kLightGroupAuxDrl,         "Light Group: DRL / Parking",   "Overrides verified DRL / Parking Lights group (0x3EDD8F5C) via _SET_LIGHTS_STATE."},
+    {kLightGroupBrake,          "Light Group: Brake Lights",    "Overrides verified Brake Lights group (0x6D5BC0DC) via _SET_LIGHTS_STATE."},
+    {kLightGroupIndicatorLeft,  "Light Group: Left Indicator",  "Overrides verified Left Turn Indicator group (0xE91D4563) via _SET_LIGHTS_STATE."},
+    {kLightGroupIndicatorRight, "Light Group: Right Indicator", "Overrides verified Right Turn Indicator group (0xF9C8D7FC) via _SET_LIGHTS_STATE."},
+    {kLightGroupInterior,       "Light Group: Interior Cabin",  "Overrides verified Interior Cabin Light group (0xBD3F844B) via _SET_LIGHTS_STATE."},
+    {kLightGroupTaxi,           "Light Group: Taxi Roof Light", "Overrides verified Taxi Roof Light group (0x5D24F2B3) via _SET_LIGHTS_STATE."},
+}};
+
+// ---------------------------------------------------------------------------
+// Custom License Plate Text Pipeline (GTA VI 1.0.2.1 CPlateData, max 8 chars)
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t kMaxPlateTextLen = 8u;
+
+inline constexpr std::array<const char*, 6> kPlatePresets = {{
+    "LARPMOD",
+    "LEONIDA",
+    "VICE6",
+    "JASON",
+    "LUCIA",
+    "OUTLAW",
+}};
+
+// Sanitizes arbitrary text into valid 1.0.2.1 CPlateData uppercase ASCII
+// ('A'-'Z', '0'-'9', internal spaces trimmed at edges), capped at 8 characters.
+[[nodiscard]] std::string sanitize_plate_text(std::string_view raw);
+
+// Returns true iff the mapped GTA VI 1.0.2.1 image exposes the verified
+// CPlateData pipeline (0x00D35050, 0x04EC8C40, 0x0037D880, 0x038A34C0, 0x03D3B2B0, 0x012941F0).
+[[nodiscard]] bool plate_writer_ready() noexcept;
+
+// SEH + VirtualQuery guarded reader for live CPlateData text via 0x012941F0.
+// Safely returns false when offline or on non-matching binaries.
+[[nodiscard]] bool read_vehicle_plate_text(vise::NativeHandle vehicle,
+                                           std::string& out_text) noexcept;
+
+// SEH + VirtualQuery guarded writer for custom 1..8 char license plate text
+// via CPlateData::SetPlateText (0x038A34C0) + ApplyPlateShader (0x03D3B2B0)
+// + CVehicleModComponent+0x508 mirror. Safely no-ops when offline.
+[[nodiscard]] bool set_vehicle_plate_text(vise::NativeHandle vehicle,
+                                          std::string_view raw_text,
+                                          std::string* out_applied = nullptr) noexcept;
+
+// ---------------------------------------------------------------------------
+// Loaded Weather Table (reads currently loaded 1.0.2.1 weather hash table)
+// ---------------------------------------------------------------------------
+[[nodiscard]] std::vector<uint32_t> read_loaded_weather_hashes() noexcept;
+[[nodiscard]] bool read_weather_frozen_flag(uint8_t& out_frozen) noexcept;
+
+// ---------------------------------------------------------------------------
+// Ped ModelInfo Lookup & Live CModelInfo / PedPool / COutfitManager Enumerators
+// ---------------------------------------------------------------------------
+[[nodiscard]] uint64_t pick_loaded_ped_model_hash64(size_t pick_index = 0u) noexcept;
+
+// SEH-guarded walk of CModelInfo (0x076D5C98..0x076D5CC0, MI_TYPE_PED == 6).
+[[nodiscard]] std::vector<LiveModelEntry> enumerate_loaded_ped_models(size_t max_entries = 512u) noexcept;
+
+// SEH-guarded walk of CModelInfo (0x076D5C98..0x076D5CC0, (info+0x52 & 2) != 0 and not ped/veh).
+[[nodiscard]] std::vector<LiveModelEntry> enumerate_loaded_object_models(size_t max_entries = 512u) noexcept;
+
+// Re-export pure AABB human-scale prop evaluator from object_ped_catalog.hpp.
+using ::vise_menu::evaluate_human_scale_prop_aabb;
+
+// Scans live world CObject instances in g_ObjectPool (0x0ABBE2E8, active draw_handler != 0,
+// (mi+0x99 & 7) == 1, readable AABB [mi+0x30]/[mi+0x40]) first, rejecting all >14m shells and
+// <0.08m markers and prioritizing 0.55..4.5m solid human-scale props, then fills remaining slots
+// from CModelInfo (0.25..12.0m). Offline-safe (returns empty vector when game image is not mapped).
+[[nodiscard]] std::vector<LiveModelEntry> enumerate_human_scale_props(size_t max_results = 256u) noexcept;
+
+// ---------------------------------------------------------------------------
+// 1.0.2.1 TLS Script-Program Task-Token Async Spawner
+// Non-blocking frame-polled design for VISE on_tick (never blocks with Sleep/WAIT).
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kPedTaskTypeHash     = 0x50C400F33D4A0D55ULL;
+inline constexpr uint64_t kVehicleTaskTypeHash = 0xB160382E3F59FF92ULL;
+inline constexpr uint64_t kObjectTaskTypeHash  = 0x5A67CA801EB43EC7ULL;
+
+struct AsyncEntityTask {
+    bool active = false;
+    bool is_item_task = false;
+    uint64_t holder[4]{};
+    uint32_t strong_handle = 0u;
+    int32_t tls_slot = -1;
+    int32_t frames_polled = 0;
+    int32_t max_frames = 300;
+    int32_t submit_retries = 0;
+};
+
+[[nodiscard]] bool async_task_spawner_ready() noexcept;
+[[nodiscard]] int32_t current_game_tls_slot() noexcept;
+[[nodiscard]] uint32_t find_script_task_token(uint64_t type_hash) noexcept;
+[[nodiscard]] bool is_transient_task_token_reason(std::string_view reason) noexcept;
+
+// Submits PED::_CREATE_PED_OUTFIT_VARIANT (0x84FAC91ED5FE7B56, 14 cells) with the active script
+// program's kPedTaskTypeHash token and pins the returned task handle. Never blocks.
+[[nodiscard]] bool submit_ped_create_task(const natives::Invoker& inv,
+                                          uint64_t model64,
+                                          vise::Vec3 pos,
+                                          float heading_rad,
+                                          AsyncEntityTask& out_task,
+                                          std::string* out_reason = nullptr) noexcept;
+
+// Submits OBJECT::CREATE_OBJECT_NO_OFFSET (0xB5D931480F975EE7, 11 cells) with the active script
+// program's kObjectTaskTypeHash token and pins the returned task handle. Never blocks.
+[[nodiscard]] bool submit_object_create_task(const natives::Invoker& inv,
+                                             uint64_t model64,
+                                             vise::Vec3 pos,
+                                             bool dynamic,
+                                             bool force_object,
+                                             uint32_t flags,
+                                             AsyncEntityTask& out_task,
+                                             std::string* out_reason = nullptr) noexcept;
+
+// Fit selector passed in cell 7 of VI_GIVE_ITEM_TO_PED_ASYNC (0xF6B90B9A3B4F8493).
+enum class GiveItemFit : uint64_t {
+    Keep       = 0ULL,                        // Equip only if there is room in that carry class
+    SwapDrop   = 1ULL | (1ULL << 32u),        // Pickup swap: drops replaced weapon on ground
+    SwapRemove = 1ULL | (2ULL << 32u),        // Clean swap: removes replaced weapon instead of dropping
+    Store      = 2ULL,                        // Store in inventory without equipping
+};
+
+// Submits VI_GIVE_ITEM_TO_PED_ASYNC (0xF6B90B9A3B4F8493, 10 cells) with kVehicleTaskTypeHash token
+// and pins the returned task handle. Never blocks.
+[[nodiscard]] bool submit_give_item_task(const natives::Invoker& inv,
+                                         vise::NativeHandle ped,
+                                         uint32_t item_hash,
+                                         int count,
+                                         AsyncEntityTask& out_task,
+                                         std::string* out_reason = nullptr) noexcept;
+
+[[nodiscard]] bool submit_give_item_task_ex(const natives::Invoker& inv,
+                                            vise::NativeHandle ped,
+                                            uint32_t item_hash,
+                                            int count,
+                                            GiveItemFit fit_mode,
+                                            AsyncEntityTask& out_task,
+                                            std::string* out_reason = nullptr) noexcept;
+
+// Non-blocking per-tick poller for an active AsyncEntityTask.
+// Returns:
+//   0  -> still running (call again next tick)
+//   1  -> finished cleanly (task unpinned; out_handle populated for entity tasks)
+//  -1  -> failed, refused (out_refused = true), or timed out (timed-out running tasks stay pinned to avoid heap corruption)
+[[nodiscard]] int poll_async_entity_task(AsyncEntityTask& task,
+                                         vise::NativeHandle& out_handle,
+                                         bool& out_refused) noexcept;
+
+// ---------------------------------------------------------------------------
+// Story Character Inventory Wardrobe (Jason / Lucia)
+// ---------------------------------------------------------------------------
+struct WardrobeOwnedItem {
+    uint32_t item_hash = 0u;
+    uint32_t slot_hash = 0u;
+    bool worn = false;
+    uint64_t guid[2]{};
+};
+
+struct PlayerWardrobeState {
+    int32_t inventory_id = -1;
+    uint32_t character_slot = 0u;
+    uint64_t wardrobe_guid[2]{};
+    bool is_male = true; // true = Jason, false = Lucia
+    std::vector<WardrobeOwnedItem> items;
+
+    [[nodiscard]] const WardrobeOwnedItem* find_owned(uint32_t item_hash) const noexcept {
+        for (const auto& entry : items) {
+            if (entry.item_hash == item_hash) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+};
+
+enum class WardrobeEquipStatus : int {
+    Failed = 0,
+    EquippedImmediately = 1, // Owned -> _INVENTORY_EQUIP_ITEM_WITH_GUID executed immediately
+    EnqueuedGiveItem = 2,    // Unowned -> out_give_task submitted; poll until done, then reload & equip
+    NotWorn = 3,             // Unequip requested for an item not currently worn
+};
+
+// Resolves a Ped's PersChar info hash (kPersCharJason / kPersCharLucia / 0).
+// A ped is a story protagonist only when PERSCHAR_GET_INDEX_FROM_PED yields Jason/Lucia
+// or GET_ENTITY_MODEL is player_lucia / player_jason. Never falls back to the player slot.
+[[nodiscard]] uint32_t resolve_ped_perschar_hash(const natives::Invoker& inv,
+                                                 vise::NativeHandle ped) noexcept;
+
+// Reads Jason's (want_male == 1), Lucia's (want_male == 0), or the active protagonist's (want_male < 0)
+// live inventory wardrobe tree (owned items, worn flags, and 16-byte GUIDs). Offline-safe.
+[[nodiscard]] bool load_player_wardrobe(const natives::Invoker& inv,
+                                        vise::NativeHandle ped,
+                                        PlayerWardrobeState& out_state,
+                                        int want_male = -1) noexcept;
+
+// Low-level wrapper around _INVENTORY_EQUIP_ITEM_WITH_GUID (0x7AD89F2F8CBCEE1D).
+[[nodiscard]] int32_t set_wardrobe_guid_equipped(const natives::Invoker& inv,
+                                                 int32_t inventory_id,
+                                                 const uint64_t guid[2],
+                                                 bool equip_on,
+                                                 uint32_t reason = 0u) noexcept;
+
+// Unequips worn inventory rows whose catalog category matches `tag_hash`.
+// When clear_story_overrides is true, also clears PERSCHAR / preset outfit overrides.
+// Returns true iff at least one item was unequipped or a story preset override was cleared.
+[[nodiscard]] bool strip_wardrobe_inventory_slot(const natives::Invoker& inv,
+                                                 vise::NativeHandle ped,
+                                                 const PlayerWardrobeState& state,
+                                                 uint32_t tag_hash,
+                                                 size_t* out_unequipped = nullptr,
+                                                 bool* out_cleared_preset = nullptr,
+                                                 bool clear_story_overrides = true) noexcept;
+
+// Live outfit-collection strip (Lucia, Jason, and morphed NPCs). Copies the ped into a
+// collection, removes matching MetaPed items, then commits an outfit request
+// (FILL_OUTFIT_COLLECTION_WITH_FILTER -> collection+0x7C/+0x7D). The collection is
+// LEFT LIVE when `request_pending` is set. Caller must poll HAS_OUTFIT_REQUEST_LOADED,
+// APPLY_OUTFIT_REQUEST_TO_PED, then RELEASE_OUTFIT_COLLECTION. Releasing on the same
+// tick as the commit cancels the request (0x027724C0 zeroes +0x7C).
+struct OutfitSlotStripResult {
+    bool ped_is_protag = false;
+    bool collection_ready = false;
+    bool applied = false;
+    bool request_pending = false;
+    bool knocked_props = false;
+    uint32_t inspected = 0u;
+    uint32_t removed = 0u;
+    uint32_t collection = 0xFFFFFFFFu;
+    uint64_t request_lo = 0u;
+    uint32_t request_hi = 0u;
+    uint32_t distinct_slot_count = 0u;
+    uint32_t distinct_slots[8]{};
+};
+
+[[nodiscard]] OutfitSlotStripResult strip_ped_outfit_slot(const natives::Invoker& inv,
+                                                         vise::NativeHandle ped,
+                                                         uint32_t menu_tag_hash) noexcept;
+
+// Clears PERSCHAR / preset outfit overrides for a story protagonist so live wardrobe
+// changes are not overwritten by story mission outfits.
+[[nodiscard]] bool clear_story_outfit_overrides(const natives::Invoker& inv,
+                                                vise::NativeHandle ped,
+                                                uint32_t char_hash) noexcept;
+
+// Removes the given 1.0.2.1 MetaPed category hashes directly from a live ped via
+[[nodiscard]] bool remove_ped_metaped_categories(const natives::Invoker& inv,
+                                                 vise::NativeHandle ped,
+                                                 const uint32_t* categories,
+                                                 size_t count,
+                                                 std::string* out_reason = nullptr) noexcept;
+
+// Dresses a live ped in place using the game's 1.0.2.1 look-inventory pipeline
+// (0x01AD8D40 -> 0x01AD8A60 -> 0x02772770 -> 0x027993D0 with game completion 0x0384FD20),
+// Works for clothing, outfits, hair, hair colors, and cosmetics without despawning the ped
+// or waiting on inventory item grants.
+[[nodiscard]] bool dress_ped_live_items(const natives::Invoker& inv,
+                                        vise::NativeHandle ped,
+                                        const uint32_t* item_hashes,
+                                        size_t count,
+                                        std::string* out_reason = nullptr,
+                                        uint32_t* out_last_fill_rc = nullptr) noexcept;
+
+// Equips or unequips a wardrobe item by hash for the character represented by `state`.
+// - equip_on == true & owned  -> unequips worn items in the same catalog category, equips item immediately.
+// - equip_on == true & !owned -> calls submit_give_item_task(..., out_give_task) and returns EnqueuedGiveItem.
+// - equip_on == false         -> unequips item if currently worn (else returns NotWorn).
+[[nodiscard]] WardrobeEquipStatus equip_wardrobe_inventory_item(
+    const natives::Invoker& inv,
+    vise::NativeHandle ped,
+    const PlayerWardrobeState& state,
+    uint32_t item_hash,
+    bool equip_on,
+    AsyncEntityTask& out_give_task,
+    std::string* out_reason = nullptr) noexcept;
+
+// Live g_RawPedPool (0x0ABB6918) snapshot/diff for PED::_CREATE_PED_OUTFIT -> PLAYER::_CHANGE_PLAYER_TO_PED.
+struct PedPoolSnapshot {
+    uintptr_t storage = 0;
+    uint32_t stride = 0;
+    uint32_t capacity = 0;
+    uintptr_t slots = 0;
+    uint32_t mask = 0;
+    std::vector<uint32_t> states;
+};
+
+[[nodiscard]] bool snapshot_ped_pool(PedPoolSnapshot& out) noexcept;
+
+// Compares current ped pool against `before` and returns:
+//   -1 if pool moved/invalid, 0 if still pending, 1 if unique match found, 2 if ambiguous.
+[[nodiscard]] int find_spawned_ped(const natives::Invoker& inv,
+                                   const PedPoolSnapshot& before,
+                                   uint64_t model_hash,
+                                   vise::Vec3 target_pos,
+                                   vise::NativeHandle& out_ped) noexcept;
+
+// SEH-guarded walk of g_RawPedPool (0x0ABB6918) returning nearby NPCs (excluding player_ped) sorted by distance.
+[[nodiscard]] std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
+                                                           vise::NativeHandle player_ped,
+                                                           vise::Vec3 player_pos,
+                                                           float max_distance = 120.0f,
+                                                           size_t max_results = 32u) noexcept;
+
+// Resolves ped bodyType (0 if *(u32*)(modelInfo+0x264) == 0xF6A70676 else 1).
+[[nodiscard]] bool read_ped_body_type(vise::NativeHandle ped, uint32_t& out_body_type) noexcept;
+
+// SEH-guarded walk of COutfitManager::g_PresetOutfitCatalog (0x0AB567B8 / 0x0AB567C0).
+[[nodiscard]] std::vector<LiveOutfitPresetEntry> enumerate_loaded_outfit_presets(size_t max_entries = 256u) noexcept;
+
+// SEH-guarded walk of COutfitManager::g_OutfitItemCatalogs (0x0AB566C0) & g_OutfitKitCatalogs (0x0AB56730).
+[[nodiscard]] std::vector<LiveWardrobeItemEntry> enumerate_loaded_outfit_items(uint32_t body_type,
+                                                                               bool include_kits = true,
+                                                                               size_t max_entries = 512u) noexcept;
+
+// ---------------------------------------------------------------------------
+// 1.0.2.1 Engine-Native First-Person Camera View Mode Controller
+// ChuangHoward902/first-person-native.
+// Verifies PE64 build stamp, image size, 3 byte signatures, and camera vtable
+// slot 5 before touching any code; all memory access is SEH-guarded and
+// restores both the view-mode request (+0xA8) and call site on OFF / unload.
+// ---------------------------------------------------------------------------
+[[nodiscard]] bool firstperson_native_supported(std::string* out_why = nullptr) noexcept;
+void firstperson_native_tick(bool want_on, bool paused, double now_seconds) noexcept;
+void firstperson_native_shutdown() noexcept;
+[[nodiscard]] int firstperson_native_mode() noexcept;
+[[nodiscard]] const char* firstperson_native_status(bool want_on,
+                                                    bool paused_freecam,
+                                                    bool paused_vehicle) noexcept;
+
+} // namespace vise_menu::scarlett
